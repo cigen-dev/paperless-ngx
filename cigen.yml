@@ -1,0 +1,492 @@
+# cigen trial config for a fork of paperless-ngx/paperless-ngx (planner mode), pushed on `test-me-cigen`.
+# Converted: ci-backend.yml, ci-frontend.yml, ci-docs.yml, ci-lint.yml, with steps copied from the workflows at
+# 1d0211b16. Dropped from each: the dorny/paths-filter `changes` job and the `gate` job (cigen_plan and cigen_gate
+# replace them). Left out of the trial on both branches: ci-docker.yml (pushes images to registries, and runs on
+# push only to dev and beta), ci-static-analysis.yml (no inputs: it would run on every push either way, and uploads
+# to code scanning), CodeQL and the bot workflows. Removed on both branches: Codecov uploads (they'd publish the
+# fork's coverage) and the GitHub Pages steps (Pages isn't enabled on the fork; deploy only runs on main anyway).
+#
+# PYTHON MODULE: every place marked "PYTHON MODULE" below is setup a Python/uv module would replace (setup-python,
+# setup-uv with its cache, `uv sync --frozen`, the uv version and Python version resolved by date, pyproject.toml and
+# uv.lock as derived inputs). There's no such module in cigen yet: this is the evidence for one.
+provider: github
+input_groups:
+  # uv project files. uv.lock is also a derived input (root lockfile); no .python-version.
+  py_deps: ['/pyproject.toml', '/uv.lock']
+  # The Django backend, without src/locale/: no .mo file is tracked and Django reads only compiled .mo files, so the
+  # .po catalogues (Crowdin and the "Auto translate strings" bot) can't change a test result. Tests live under src/.
+  backend_src:
+    - 'src/conftest.py'
+    - 'src/manage.py'
+    - 'src/documents/**'
+    - 'src/paperless/**'
+    - 'src/paperless_ai/**'
+    - 'src/paperless_mail/**'
+    - 'src/paperless_testing/**'
+  # The repo-root composite action. `uses: $/...` isn't followed as a derived input (cigen gap), so listed by hand.
+  apt_install: ['.github/actions/apt-install/**']
+  # src-ui project config: package.json, pnpm-lock/workspace, .npmrc, angular.json, tsconfig*, jest/eslint config,
+  # setup-jest.ts, playwright.config.ts, the jest mocks. Not messages.xlf (extraction output, read by no build).
+  ui_root:
+    - 'src-ui/*.json'
+    - 'src-ui/*.js'
+    - 'src-ui/*.ts'
+    - 'src-ui/pnpm-lock.yaml'
+    - 'src-ui/pnpm-workspace.yaml'
+    - 'src-ui/.npmrc'
+    - 'src-ui/__mocks__/**'
+  # The Angular app without its translations (src-ui/src/locale/*.xlf): every file directly in src-ui/src
+  # (index.html, main.ts, styles, icons) and its app, assets, environments and test folders.
+  ui_app:
+    - 'src-ui/src/*.*'
+    - 'src-ui/src/app/**'
+    - 'src-ui/src/assets/**'
+    - 'src-ui/src/environments/**'
+    - 'src-ui/src/test/**'
+  # Angular i18n catalogues: the production build and the e2e serve configuration localize.
+  ui_locale: ['src-ui/src/locale/**']
+workflows:
+  backend:
+    skip: planner
+    github:
+      name: Backend Tests
+      on:
+        push:
+          branches-ignore:
+            - 'translations**'
+        pull_request:
+          branches-ignore:
+            - 'translations**'
+        workflow_dispatch: {}
+      concurrency:
+        group: backend-${{ github.event.pull_request.number || ((github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.run_id) || github.ref }}
+        cancel-in-progress: true
+      env:
+        DEFAULT_UV_VERSION: "0.13.x"
+        UV_LINK_MODE: copy
+      permissions: {}
+    jobs:
+      # Four Python versions as a cigen matrix (one key, same values as GitHub's matrix).
+      # Inputs beyond their paths filter: docs/assets/** and docker/compose/test-nginx.conf, which the CI compose
+      # file mounts into the nginx service the `nginx`-marked tests call. The compose file itself is named in a step
+      # (derived). Its images are pinned tags. setup-python's "3.1x" and uv "0.13.x" float on patch releases, and
+      # apt-install's packages are unpinned (like the runner image): not treated as reasons for no inputs.
+      test:
+        image: ubuntu-26.04
+        checkout: {persist-credentials: false}
+        matrix:
+          python-version: ['3.11', '3.12', '3.13', '3.14']
+        inputs: ['@backend_src', '@py_deps', '@apt_install', 'docker/compose/docker-compose.ci-test.yml', 'docker/compose/test-nginx.conf', 'docs/assets/**']
+        github:
+          name: "Python ${{ matrix.python-version }}"
+          permissions:
+            contents: read
+        steps:
+          - name: Start containers
+            run: |
+              docker compose --file docker/compose/docker-compose.ci-test.yml pull --quiet
+              docker compose --file docker/compose/docker-compose.ci-test.yml up --detach
+          # PYTHON MODULE: this step, setup-uv and `uv sync --frozen` below are what a python/uv module would emit.
+          - name: Set up Python
+            id: setup-python
+            uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+            with:
+              python-version: "${{ matrix.python-version }}"
+          - name: Install uv
+            uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+            with:
+              version: ${{ env.DEFAULT_UV_VERSION }}
+              enable-cache: true
+              python-version: ${{ steps.setup-python.outputs.python-version }}
+          - name: Install system dependencies
+            timeout-minutes: 12
+            uses: $/.github/actions/apt-install
+            with:
+              packages: unpaper tesseract-ocr ghostscript poppler-utils qpdf
+          - name: Install Python dependencies
+            env:
+              PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+            run: |
+              uv sync \
+                --python "${PYTHON_VERSION}" \
+                --group testing \
+                --frozen
+          - name: List installed Python dependencies
+            run: |
+              uv pip list
+          - name: Run tests
+            env:
+              PAPERLESS_CI_TEST: 1
+              PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+            run: |
+              uv run \
+                --python "${PYTHON_VERSION}" \
+                --dev \
+                --frozen \
+                pytest
+          - name: Stop containers
+            if: always()
+            run: |
+              docker compose --file docker/compose/docker-compose.ci-test.yml logs
+              docker compose --file docker/compose/docker-compose.ci-test.yml down
+      # pyrefly and mypy (both continue-on-error) over src/; mypy-baseline filters against .mypy-baseline.txt.
+      typing:
+        image: ubuntu-26.04
+        checkout: {persist-credentials: false}
+        inputs: ['@backend_src', '@py_deps', '.mypy-baseline.txt', '.pyrefly-baseline.json']
+        env:
+          DEFAULT_PYTHON: "3.12"
+          PAPERLESS_SECRET_KEY: "ci-typing-not-a-real-secret"
+        github:
+          name: Check project typing
+          permissions:
+            contents: read
+        steps:
+          # PYTHON MODULE: this step, setup-uv and `uv sync --frozen` below are what a python/uv module would emit.
+          - name: Set up Python
+            id: setup-python
+            uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+            with:
+              python-version: "${{ env.DEFAULT_PYTHON }}"
+          - name: Install uv
+            uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+            with:
+              version: ${{ env.DEFAULT_UV_VERSION }}
+              enable-cache: true
+              python-version: ${{ steps.setup-python.outputs.python-version }}
+          - name: Install Python dependencies
+            env:
+              PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+            run: |
+              uv sync \
+                --python "${PYTHON_VERSION}" \
+                --group testing \
+                --group typing \
+                --frozen
+          - name: List installed Python dependencies
+            run: |
+              uv pip list
+          - name: Check typing (pyrefly)
+            continue-on-error: true
+            run: |
+              uv run pyrefly \
+                check \
+                src/
+          - name: Cache Mypy
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: .mypy_cache
+              key: ${{ runner.os }}-mypy-py${{ env.DEFAULT_PYTHON }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+              restore-keys: |
+                ${{ runner.os }}-mypy-py${{ env.DEFAULT_PYTHON }}-
+                ${{ runner.os }}-mypy-
+          - name: Check typing (mypy)
+            continue-on-error: true
+            run: |
+              uv run mypy \
+                --show-error-codes \
+                --warn-unused-configs \
+                src/ | uv run mypy-baseline filter
+  frontend:
+    skip: planner
+    github:
+      name: Frontend Tests
+      on:
+        push:
+          branches-ignore:
+            - 'translations**'
+        pull_request:
+          branches-ignore:
+            - 'translations**'
+        workflow_dispatch: {}
+      concurrency:
+        group: frontend-${{ github.event.pull_request.number || ((github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.run_id) || github.ref }}
+        cancel-in-progress: true
+      permissions: {}
+    jobs:
+      # Every frontend job keeps pnpm/action-setup + setup-node 24.x + actions/cache + pnpm install as written: the
+      # node module can't load src-ui/package.json (it reads `~22.3.0` semver ranges as home-directory paths: cigen
+      # bug, see the note). So setup-node's `24.x` hashes as text and a new Node 24 release doesn't rerun anything.
+      # src-ui/pnpm-lock.yaml isn't a root lockfile, so it's listed in @ui_root; every package.json is derived.
+      install-dependencies:
+        image: ubuntu-26.04
+        checkout: {persist-credentials: false}
+        inputs: ['@ui_root']
+        github:
+          name: Install Dependencies
+          permissions:
+            contents: read
+        steps:
+          # NODE MODULE: pnpm, setup-node, the cache and install below are what `modules: [node: {path: src-ui}]` emits, once
+          # the tilde-range fix ships (it refuses this package.json today).
+          - name: Install pnpm
+            uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+            with:
+              package_json_file: src-ui/package.json
+          - name: Use Node.js 24
+            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+            with:
+              node-version: 24.x
+              cache: 'pnpm'
+              cache-dependency-path: 'src-ui/pnpm-lock.yaml'
+          - name: Cache frontend dependencies
+            id: cache-frontend-deps
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: |
+                ~/.pnpm-store
+                ~/.cache
+              key: ${{ runner.os }}-frontend-${{ hashFiles('src-ui/pnpm-lock.yaml') }}
+          - name: Install dependencies
+            run: cd src-ui && pnpm install
+      # ng lint: lintFilePatterns src/**/*.ts and src/**/*.html (no translations, no e2e).
+      lint:
+        image: ubuntu-26.04
+        needs: install-dependencies
+        checkout: {persist-credentials: false}
+        inputs: ['@ui_root', '@ui_app']
+        github:
+          name: Lint
+          permissions:
+            contents: read
+        steps:
+          # NODE MODULE: pnpm, setup-node, the cache and install below are what `modules: [node: {path: src-ui}]` emits, once
+          # the tilde-range fix ships (it refuses this package.json today).
+          - name: Install pnpm
+            uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+            with:
+              package_json_file: src-ui/package.json
+          - name: Use Node.js 24
+            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+            with:
+              node-version: 24.x
+              cache: 'pnpm'
+              cache-dependency-path: 'src-ui/pnpm-lock.yaml'
+          - name: Cache frontend dependencies
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: |
+                ~/.pnpm-store
+                ~/.cache
+              key: ${{ runner.os }}-frontend-${{ hashFiles('src-ui/pnpm-lock.yaml') }}
+          - name: Install dependencies
+            run: cd src-ui && pnpm install --frozen-lockfile
+          - name: Run lint
+            run: cd src-ui && pnpm run lint
+      # Jest via `ng test`, 4 shards. A cigen matrix on shard-index; the constant keys (node-version 24.x,
+      # shard-count 4) are written out in place.
+      unit-tests:
+        image: ubuntu-26.04
+        needs: install-dependencies
+        checkout: {persist-credentials: false}
+        matrix:
+          shard-index: [1, 2, 3, 4]
+        inputs: ['@ui_root', '@ui_app']
+        github:
+          name: "Unit Tests (${{ matrix.shard-index }}/4)"
+          permissions:
+            contents: read
+        steps:
+          # NODE MODULE: pnpm, setup-node, the cache and install below are what `modules: [node: {path: src-ui}]` emits, once
+          # the tilde-range fix ships (it refuses this package.json today).
+          - name: Install pnpm
+            uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+            with:
+              package_json_file: src-ui/package.json
+          - name: Use Node.js 24
+            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+            with:
+              node-version: 24.x
+              cache: 'pnpm'
+              cache-dependency-path: 'src-ui/pnpm-lock.yaml'
+          - name: Cache frontend dependencies
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: |
+                ~/.pnpm-store
+                ~/.cache
+              key: ${{ runner.os }}-frontend-${{ hashFiles('src-ui/pnpm-lock.yaml') }}
+          - name: Install dependencies
+            run: cd src-ui && pnpm install --frozen-lockfile
+          - name: Run Jest unit tests
+            run: cd src-ui && pnpm run test --max-workers=2 --shard=${{ matrix.shard-index }}/4
+      # Playwright in the pinned playwright container. playwright.config.ts starts the real Django backend
+      # (src-ui/e2e/backend.py: `uv run --project ..`), so the backend sources and uv files are inputs too, which
+      # their frontend paths filter (src-ui/** only) misses. The e2e serve configuration localizes: @ui_locale.
+      e2e-tests:
+        image: mcr.microsoft.com/playwright:v1.64.1-resolute
+        needs: install-dependencies
+        checkout: {persist-credentials: false}
+        inputs: ['@ui_root', '@ui_app', '@ui_locale', 'src-ui/e2e/**', '@backend_src', '@py_deps', '@apt_install']
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        github:
+          name: E2E Tests
+          runs-on: ubuntu-26.04
+          permissions:
+            contents: read
+        steps:
+          # NODE MODULE: pnpm, setup-node, the cache and install below are what `modules: [node: {path: src-ui}]` emits, once
+          # the tilde-range fix ships (it refuses this package.json today).
+          - name: Install pnpm
+            uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+            with:
+              package_json_file: src-ui/package.json
+          - name: Use Node.js 24
+            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+            with:
+              node-version: 24.x
+              cache: 'pnpm'
+              cache-dependency-path: 'src-ui/pnpm-lock.yaml'
+          # PYTHON MODULE: this step, setup-uv and `uv sync --frozen` below are what a python/uv module would emit.
+          - name: Set up Python
+            id: setup-python
+            uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+            with:
+              python-version: '3.12'
+          - name: Install uv
+            uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+            with:
+              version: '0.13.x'
+              enable-cache: false
+              python-version: ${{ steps.setup-python.outputs.python-version }}
+          - name: Cache frontend dependencies
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: |
+                ~/.pnpm-store
+                ~/.cache
+              key: ${{ runner.os }}-frontend-${{ hashFiles('src-ui/pnpm-lock.yaml') }}
+          - name: Install dependencies
+            run: cd src-ui && pnpm install --frozen-lockfile
+          - name: Install backend system dependencies
+            timeout-minutes: 12
+            uses: $/.github/actions/apt-install
+            with:
+              packages: libmagic1
+          - name: Install backend dependencies
+            env:
+              PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+            run: uv sync --python "${PYTHON_VERSION}" --no-dev --frozen # NOSONAR
+          - name: Run Playwright E2E tests
+            run: cd src-ui && pnpm exec playwright test
+      # Production build (localize: true, so the translations are inputs). Needs unit-tests and e2e-tests as
+      # ordering only (no artifacts), as upstream; through `needs` its hash also covers theirs.
+      frontend-build:
+        image: ubuntu-26.04
+        needs: [unit-tests, e2e-tests]
+        checkout: {persist-credentials: false, fetch-depth: 2}
+        inputs: ['@ui_root', '@ui_app', '@ui_locale']
+        github:
+          name: Frontend Build
+          permissions:
+            contents: read
+        steps:
+          # NODE MODULE: pnpm, setup-node, the cache and install below are what `modules: [node: {path: src-ui}]` emits, once
+          # the tilde-range fix ships (it refuses this package.json today).
+          - name: Install pnpm
+            uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+            with:
+              package_json_file: src-ui/package.json
+          - name: Use Node.js 24
+            uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+            with:
+              node-version: 24.x
+              cache: 'pnpm'
+              cache-dependency-path: 'src-ui/pnpm-lock.yaml'
+          - name: Cache frontend dependencies
+            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            with:
+              path: |
+                ~/.pnpm-store
+                ~/.cache
+              key: ${{ runner.os }}-frontend-${{ hashFiles('src-ui/pnpm-lock.yaml') }}
+          - name: Install dependencies
+            run: cd src-ui && pnpm install --frozen-lockfile
+          - name: Build
+            run: cd src-ui && pnpm run build --configuration=production
+  docs:
+    skip: planner
+    github:
+      name: Documentation
+      on:
+        push:
+          branches-ignore:
+            - 'translations**'
+        pull_request: {}
+        workflow_dispatch: {}
+      concurrency:
+        group: docs-${{ github.event.pull_request.number || ((github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.run_id) || github.ref }}
+        cancel-in-progress: true
+      permissions:
+        contents: read
+      env:
+        DEFAULT_UV_VERSION: "0.13.x"
+        DEFAULT_PYTHON_VERSION: "3.12"
+    jobs:
+      # zensical build. docs/advanced_usage.md snippets in ./scripts/post-consumption-example.sh (pymdownx.snippets),
+      # which their docs paths filter misses: scripts/** is an input here.
+      docs-build:
+        image: ubuntu-26.04
+        checkout: {persist-credentials: false}
+        inputs: ['docs/**', 'zensical.toml', 'scripts/**', '@py_deps']
+        github:
+          name: Build Documentation
+        steps:
+          # PYTHON MODULE: this step, setup-uv and `uv sync --frozen` below are what a python/uv module would emit.
+          - name: Set up Python
+            id: setup-python
+            uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+            with:
+              python-version: ${{ env.DEFAULT_PYTHON_VERSION }}
+          - name: Install uv
+            uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+            with:
+              version: ${{ env.DEFAULT_UV_VERSION }}
+              enable-cache: true
+              python-version: ${{ env.DEFAULT_PYTHON_VERSION }}
+          - name: Install Python dependencies
+            run: |
+              uv sync --python ${{ steps.setup-python.outputs.python-version }} --dev --frozen
+          - name: Build documentation
+            run: |
+              uv run \
+                --python ${{ steps.setup-python.outputs.python-version }} \
+                --dev \
+                --frozen \
+                zensical build --clean
+  lint:
+    skip: planner
+    github:
+      name: Lint
+      on:
+        push:
+          branches-ignore:
+            - 'translations**'
+        pull_request:
+          branches-ignore:
+            - 'translations**'
+      concurrency:
+        group: lint-${{ github.event.pull_request.number || ((github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.run_id) || github.ref }}
+        cancel-in-progress: true
+      permissions:
+        contents: read
+    jobs:
+      # prek (pre-commit) over every file: trailing-whitespace, end-of-file, codespell, mixed-line-ending,
+      # check-case-conflict read every text file. So every tracked file is an input. Job id `prek` (cigen job ids
+      # are unique across workflows, and the frontend workflow has `lint`).
+      prek:
+        image: ubuntu-slim
+        checkout: {persist-credentials: false}
+        inputs: ['**']
+        github:
+          name: Linting via prek
+        steps:
+          # PYTHON MODULE: this step, setup-uv and `uv sync --frozen` below are what a python/uv module would emit.
+          - name: Install Python
+            uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+            with:
+              python-version: "3.14"
+          - name: Run prek
+            uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0

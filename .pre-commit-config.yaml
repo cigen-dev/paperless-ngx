@@ -69,6 +69,7 @@ repos:
     rev: v6.4.3
     hooks:
       - id: beautysh
+        exclude: "^\\.github/(cigen/|workflows/(backend|frontend|docs|lint)\\.yml$)"
         types: [file]
         files: (\.sh$|/run$|/finish$)
         args:
@@ -77,10 +78,11 @@ repos:
     rev: "v0.11.0.1"
     hooks:
       - id: shellcheck
+        exclude: "^\\.github/(cigen/|workflows/(backend|frontend|docs|lint)\\.yml$)"
   - repo: https://github.com/google/yamlfmt
     rev: v0.21.0
     hooks:
       - id: yamlfmt
-        exclude: "^src-ui/pnpm-lock.yaml"
+        exclude: "(?:^src-ui/pnpm-lock.yaml)|^\\.github/(cigen/|workflows/(backend|frontend|docs|lint)\\.yml$)"
         types:
           - yaml
