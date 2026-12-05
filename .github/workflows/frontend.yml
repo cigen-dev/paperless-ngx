@@ -178,7 +178,7 @@ jobs:
       contents: read
     runs-on: ubuntu-26.04
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-resolute
+      image: mcr.microsoft.com/playwright:v1.65.1-resolute
     needs:
     - install-dependencies
     - cigen_plan

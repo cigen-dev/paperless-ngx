@@ -314,7 +314,7 @@ workflows:
       # (src-ui/e2e/backend.py: `uv run --project ..`), so the backend sources and uv files are inputs too, which
       # their frontend paths filter (src-ui/** only) misses. The e2e serve configuration localizes: @ui_locale.
       e2e-tests:
-        image: mcr.microsoft.com/playwright:v1.64.1-resolute
+        image: mcr.microsoft.com/playwright:v1.65.1-resolute
         needs: install-dependencies
         checkout: {persist-credentials: false}
         inputs: ['@ui_root', '@ui_app', '@ui_locale', 'src-ui/e2e/**', '@backend_src', '@py_deps', '@apt_install']
